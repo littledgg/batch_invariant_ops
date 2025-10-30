@@ -3,9 +3,10 @@ from collections import namedtuple
 from collections.abc import Callable
 from typing import Any, Dict
 
-import torch
+import paddle
 import triton
 import triton.language as tl
+# paddle.compat.use_torch_proxy_guard()
 
 __all__ = ["set_batch_invariant_mode", "is_batch_invariant_mode_enabled", "disable_batch_invariant_mode", "enable_batch_invariant_mode"]
 
@@ -125,25 +126,26 @@ def get_compute_units():
     for the available accelerator. Assigns the value to NUM_SMS.
     """
     NUM_SMS = None
-    device_type = getattr(torch.accelerator.current_accelerator(), "type", "cpu")
-
-    # Use match/case for device-specific logic (Python 3.10+)
-    match device_type:
-        case "cuda":
-            device_properties = torch.cuda.get_device_properties(0)
+    
+    if paddle.is_compiled_with_cuda():
+        try:
+            # 显式触发 Paddle 的 CUDA 初始化，帮助 Triton 检测到驱动
+            paddle.device.get_device()
+            device_properties = paddle.cuda.get_device_properties(0)
             NUM_SMS = device_properties.multi_processor_count
-        case "xpu":
-            device_properties = torch.xpu.get_device_properties(0)
-            NUM_SMS = device_properties.max_compute_units
-        case _:
-            print("No CUDA or XPU device available. Using CPU.")
-            # For CPU, you might want to use the number of CPU cores
-            NUM_SMS = torch.get_num_threads()
+        except Exception:
+            # 如果失败，则回退到 CPU 线程数
+            print("Could not get CUDA device properties. Falling back to CPU threads.")
+            NUM_SMS = os.cpu_count()
+    else:
+        print("No CUDA device available. Using CPU.")
+        # For CPU, use the number of CPU cores
+        NUM_SMS = os.cpu_count()
 
     return NUM_SMS
 
 
-def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None):
+def matmul_persistent(a: paddle.Tensor, b: paddle.Tensor, bias: paddle.Tensor | None = None):
     # Check constraints.
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
     assert a.dtype == b.dtype, "Incompatible dtypes"
@@ -156,8 +158,9 @@ def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | Non
     M, K = a.shape
     K, N = b.shape
     dtype = a.dtype
-    # Allocates output.
-    c = torch.empty((M, N), device=a.device, dtype=dtype)
+    # Allocates output. In PaddlePaddle, we create on the same device as input tensor
+    # Simply create the tensor without specifying device, Paddle will handle it
+    c = paddle.empty((M, N), dtype=dtype)
 
     # 1D launch kernel where each block gets its own program.
     def grid(META):
@@ -168,7 +171,7 @@ def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | Non
         )
 
     configs = {
-        torch.bfloat16: {
+        paddle.bfloat16: {
             "BLOCK_SIZE_M": 128,
             "BLOCK_SIZE_N": 128,
             "BLOCK_SIZE_K": 64,
@@ -176,7 +179,7 @@ def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | Non
             "num_stages": 3,
             "num_warps": 8,
         },
-        torch.float16: {
+        paddle.float16: {
             "BLOCK_SIZE_M": 128,
             "BLOCK_SIZE_N": 256,
             "BLOCK_SIZE_K": 64,
@@ -184,7 +187,7 @@ def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | Non
             "num_stages": 3,
             "num_warps": 8,
         },
-        torch.float32: {
+        paddle.float32: {
             "BLOCK_SIZE_M": 128,
             "BLOCK_SIZE_N": 128,
             "BLOCK_SIZE_K": 32,
@@ -209,10 +212,10 @@ def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | Non
         c.stride(0),
         c.stride(1),  #
         NUM_SMS=NUM_SMS,  #
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
-        HAS_BIAS=bias is not None,
+        A_LARGE=int(a.numel() > 2**31),
+        B_LARGE=int(b.numel() > 2**31),
+        C_LARGE=int(c.numel() > 2**31),
+        HAS_BIAS=int(bias is not None),
         **configs[dtype],
     )
     return c
@@ -281,7 +284,7 @@ def _log_softmax_kernel(
         tl.store(output_row_start_ptr + col_idx, output, mask=mask)
 
 
-def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
+def log_softmax(input: paddle.Tensor, dim: int = -1) -> paddle.Tensor:
     """
     Compute log_softmax using Triton kernel.
 
@@ -303,7 +306,7 @@ def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
     n_rows, n_cols = input_2d.shape
 
     # Allocate output tensor
-    output = torch.empty_like(input_2d)
+    output = paddle.empty_like(input_2d)
 
     # Choose block size based on the number of columns
     BLOCK_SIZE = 1024
@@ -371,10 +374,10 @@ def mean_kernel(
 
 
 def mean_dim(
-    input: torch.Tensor, dim: int, keepdim: bool = False, dtype: torch.dtype | None = None
-) -> torch.Tensor:
+    input: paddle.Tensor, dim: int, keepdim: bool = False, dtype: paddle.dtype | None = None
+) -> paddle.Tensor:
     """
-    Triton implementation of torch.mean with single dimension reduction.
+    Triton implementation of paddle.mean with single dimension reduction.
 
     Args:
         input: Input tensor
@@ -397,8 +400,8 @@ def mean_dim(
 
     # Handle dtype
     if dtype is None:
-        if input.dtype in [torch.int8, torch.int16, torch.int32, torch.int64]:
-            dtype = torch.float32
+        if input.dtype in [paddle.int8, paddle.int16, paddle.int32, paddle.int64]:
+            dtype = paddle.float32
         else:
             dtype = input.dtype
 
@@ -431,7 +434,7 @@ def mean_dim(
         output_shape = shape[:dim] + shape[dim + 1 :]
 
     # Create output tensor
-    output = torch.empty(output_shape, dtype=dtype, device=input.device)
+    output = paddle.empty(output_shape, dtype=dtype)
 
     # Reshape output for kernel
     if keepdim:
@@ -460,12 +463,17 @@ def mean_dim(
     return output
 
 
-def mm_batch_invariant(a, b):
+def mm_batch_invariant(a, b, transpose_x=False, transpose_y=False):
+    if transpose_x:
+        a = a.T
+    if transpose_y:
+        b = b.T
     return matmul_persistent(a, b)
 
 
-def addmm_batch_invariant(bias, a, b):
-    return matmul_persistent(a, b, bias=bias)
+def addmm_batch_invariant(bias, a, b, alpha=1.0, beta=1.0):
+    result = matmul_persistent(a, b, bias=bias)
+    return result
 
 
 def _log_softmax_batch_invariant(input, dim, _half_to_float):
@@ -473,22 +481,28 @@ def _log_softmax_batch_invariant(input, dim, _half_to_float):
     return log_softmax(input, dim=dim)
 
 
-def mean_batch_invariant(input, dim, keepdim=False, dtype: torch.dtype | None = None):
-    assert dtype is None or dtype == torch.float32, f"unsupported dtype: {dtype}"
+def mean_batch_invariant(input, dim, keepdim=False, dtype: paddle.dtype | None = None):
+    assert dtype is None or dtype == paddle.float32, f"unsupported dtype: {dtype}"
     if len(dim) == 1:
         return mean_dim(input, dim[0], keepdim=keepdim)
     else:
-        assert input.dtype in {torch.float16, torch.bfloat16, torch.float32}, (
+        assert input.dtype in {paddle.float16, paddle.bfloat16, paddle.float32}, (
             "only float types supported for now"
         )
         n_elems = 1
         for d in dim:
             n_elems *= input.shape[d]
-        return torch.sum(input, dim=dim, keepdim=keepdim, dtype=torch.float32) / n_elems
+        return paddle.sum(input, dim=dim, keepdim=keepdim, dtype=paddle.float32) / n_elems
 
+
+_original_ops = {
+    'mm': None,
+    'addmm': None,
+    '_log_softmax': None,
+    'mean_dim': None
+}
 
 _batch_invariant_MODE = False
-_batch_invariant_LIB = None
 
 
 def is_batch_invariant_mode_enabled():
@@ -496,38 +510,57 @@ def is_batch_invariant_mode_enabled():
 
 
 def enable_batch_invariant_mode():
-    global _batch_invariant_MODE, _batch_invariant_LIB
+    global _batch_invariant_MODE, _original_ops
     if _batch_invariant_MODE:
         return
-    dispatch_key = getattr(torch.accelerator.current_accelerator(), "type", "cpu").upper()
+    
+    # 保存原始算子实现
+    _original_ops['mm'] = paddle._C_ops.matmul
+    _original_ops['addmm'] = paddle._C_ops.addmm
+    _original_ops['log_softmax'] = paddle.nn.functional.log_softmax
+    _original_ops['mean'] = paddle.mean
+    
+    # 替换为自定义实现
+    paddle._C_ops.matmul = mm_batch_invariant
+    paddle._C_ops.addmm = addmm_batch_invariant
+    paddle.nn.functional.log_softmax = _log_softmax_batch_invariant
+    paddle.mean = mean_batch_invariant
+    
     _batch_invariant_MODE = True
-    _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
-    _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
-    _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key )
-    _batch_invariant_LIB.impl("aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key )
-    _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key )
 
 
 def disable_batch_invariant_mode():
-    global _batch_invariant_MODE, _batch_invariant_LIB
-    if _batch_invariant_LIB is not None:
-        _batch_invariant_LIB._destroy()
+    global _batch_invariant_MODE, _original_ops
+    if not _batch_invariant_MODE:
+        return
+    
+    # 恢复原始算子实现
+    if _original_ops['mm']:
+        paddle._C_ops.matmul = _original_ops['mm']
+    if _original_ops['addmm']:
+        paddle._C_ops.addmm = _original_ops['addmm']
+    if _original_ops['log_softmax']:
+        paddle.nn.functional.log_softmax = _original_ops['log_softmax']
+    if _original_ops['mean']:
+        paddle.mean = _original_ops['mean']
+    
     _batch_invariant_MODE = False
-    _batch_invariant_LIB = None
 
 
 @contextlib.contextmanager
 def set_batch_invariant_mode(enabled: bool = True):
-    global _batch_invariant_MODE, _batch_invariant_LIB
-    old_data = (_batch_invariant_MODE, _batch_invariant_LIB)
+    global _batch_invariant_MODE, _original_ops
+    old_mode = _batch_invariant_MODE
+    # old_ops = _original_ops.copy()
     if enabled:
         enable_batch_invariant_mode()
     else:
         disable_batch_invariant_mode()
     yield
-    if _batch_invariant_LIB is not None:
-        _batch_invariant_LIB._destroy()
-    _batch_invariant_MODE, _batch_invariant_LIB = old_data
+    if old_mode:
+        enable_batch_invariant_mode()
+    else:
+        disable_batch_invariant_mode()
 
 
 AttentionBlockSize = namedtuple("AttentionBlockSize", ["block_m", "block_n"])
